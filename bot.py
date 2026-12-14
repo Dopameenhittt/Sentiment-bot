@@ -25,7 +25,8 @@ threading.Thread(target=start_server, daemon=True).start()
 # ===================================================
 
 # ================= CONFIGURATION =================
-GEMINI_API_KEY = "AQ.Ab8RN6LcdK1NXuQFfuGeTBJXVnxz2vVBB__122KbqQQPw1dUtw"
+# อ่านคีย์จาก Environment Variable แทนการฝังในโค้ด (ตั้งค่าใน Render > Environment)
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "")
 
 RSS_FEEDS = {
     "Reddit/WSB": "https://www.reddit.com/r/wallstreetbets/new/.rss",
