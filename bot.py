@@ -41,8 +41,8 @@ KEYWORDS = ["BTC", "ETH", "FED", "NVDA", "GOLD", "XAUUSD", "CALLS", "PUTS", "BIT
 CSV_FILE = "market_sentiment.csv"
 INTERVAL_SECONDS = 300
 
-TELEGRAM_BOT_TOKEN = "8286819909:AAEgdSYG2-ogY4Ir3P_xJi1nzKapKcle75Q"
-TELEGRAM_CHAT_ID = "8926277994"
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 # =================================================
 
 client = genai.Client(api_key=GEMINI_API_KEY.strip())
