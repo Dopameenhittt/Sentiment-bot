@@ -28,14 +28,17 @@ def screen_with_groq(groq_client, title):
     คัดกรองก่อนว่าข่าวนี้เป็น catalyst ที่มีโอกาสขยับราคาจริงไหม
     ใช้ Groq (โควตาฟรีสูงกว่า Gemini มาก) เป็นด่านแรก ประหยัดโควตา Gemini
     ไว้สำหรับข่าวที่มีโอกาสเป็นสัญญาณจริงเท่านั้น
+    คืนค่า (is_catalyst, groq_ok, groq_ms) — groq_ok=False เมื่อเรียก Groq ไม่สำเร็จ
+    groq_ms คือเวลาที่ใช้เรียก Groq (มิลลิวินาที) เก็บไว้ประเมินผลขั้นที่ 1 และเวลาประมวลผล
     """
     if not GROQ_API_KEY:
-        return True  # ไม่ได้ตั้งค่า Groq ไว้ ให้ผ่านไปวิเคราะห์กับ Gemini ตามปกติ
+        return True, False, None  # ไม่ได้ตั้งค่า Groq ไว้ ให้ผ่านไปวิเคราะห์กับ Gemini ตามปกติ
     prompt = f"""Is this news headline likely to be a real market-moving catalyst
 (e.g. Fed decision, regulation, earnings, major hack/exploit, macro data)
 as opposed to casual opinion/chatter/meme content?
 Headline: "{title}"
 Respond strictly in JSON: {{"is_catalyst": true or false}}"""
+    started = time.perf_counter()
     try:
         response = groq_client.chat.completions.create(
             model="openai/gpt-oss-20b",
@@ -44,10 +47,12 @@ Respond strictly in JSON: {{"is_catalyst": true or false}}"""
             temperature=0,
         )
         result = json.loads(response.choices[0].message.content)
-        return bool(result.get("is_catalyst", False))
+        groq_ms = round((time.perf_counter() - started) * 1000)
+        return bool(result.get("is_catalyst", False)), True, groq_ms
     except Exception as e:
         print(f"Groq screen error: {type(e).__name__}: {e}")
-        return True  # Groq ล้มเหลว ให้ผ่านไปให้ Gemini ตัดสินแทน กันข่าวสำคัญหลุด
+        groq_ms = round((time.perf_counter() - started) * 1000)
+        return True, False, groq_ms  # Groq ล้มเหลว ให้ผ่านไปให้ Gemini ตัดสินแทน กันข่าวสำคัญหลุด
 
 
 def get_news_lag_minutes(entry):
@@ -696,7 +701,7 @@ def load_processed_links():
     return links
 
 
-def save_records(rows, skipped_links=None):
+def save_records(rows, skipped_links=None, stage1_rows=None):
     """บันทึกผลวิเคราะห์ + ลิงก์ที่ประมวลผลแล้วลง Neon (แทน CSV เดิม)
     skipped_links: ลิงก์ที่ Groq คัดว่าไม่ใช่ catalyst ต้องบันทึกลง processed_links ด้วย
     เพื่อไม่ต้องคัดกรองซ้ำในรอบถัดไป (ไม่ต้องมีแถวใน market_sentiment)"""
@@ -708,13 +713,14 @@ def save_records(rows, skipped_links=None):
                     cur.execute(
                         """
                         INSERT INTO market_sentiment
-                            (link, source, asset, title, sentiment, confidence, action, reason, price_at_alert, lag_minutes)
-                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                            (link, source, asset, title, sentiment, confidence, action, reason, price_at_alert, lag_minutes,
+                             groq_ms, gemini_ms)
+                        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                         ON CONFLICT (link) DO NOTHING;
                         """,
                         (r["link"], r["source"], r["asset"], r["title"],
                          r["sentiment"], r["confidence"], r["action"], r["reason"], price_at_alert,
-                         r.get("lag_minutes"))
+                         r.get("lag_minutes"), r.get("groq_ms"), r.get("gemini_ms"))
                     )
                     cur.execute(
                         """
@@ -732,6 +738,15 @@ def save_records(rows, skipped_links=None):
                         ON CONFLICT (link_url) DO NOTHING;
                         """,
                         (link,)
+                    )
+                # บันทึกผลขั้นที่ 1 ทุกรายการ (ทั้งผ่านและถูกคัดออก) ไว้ประเมิน Precision/Recall ของ Groq
+                for s1 in (stage1_rows or []):
+                    cur.execute(
+                        """
+                        INSERT INTO stage1_log (link, source, title, is_catalyst, groq_ok, groq_ms)
+                        VALUES (%s, %s, %s, %s, %s, %s);
+                        """,
+                        (s1["link"], s1["source"], s1["title"], s1["is_catalyst"], s1["groq_ok"], s1["groq_ms"])
                     )
             conn.commit()
     except Exception as e:
@@ -779,6 +794,7 @@ def background_bot_worker():
 
             new_records = []
             skipped_links = []
+            stage1_rows = []
             analyses_this_scan = 0
             skipped_by_groq = 0
             quota_hit = False
@@ -816,11 +832,17 @@ def background_bot_worker():
 
                     if any(_word_match(full_text.upper(), k) for k in KEYWORDS):
                         # ด่านแรก: ให้ Groq คัดว่าเป็น catalyst จริงไหม ก่อนจะเปลือง Gemini quota
-                        if groq_client and not screen_with_groq(groq_client, title):
-                            processed_links.add(link)  # ไม่ต้องกลับมาดูซ้ำ ไม่ใช่ catalyst
-                            skipped_links.append(link)
-                            skipped_by_groq += 1
-                            continue
+                        groq_ms = None
+                        if groq_client:
+                            is_catalyst, groq_ok, groq_ms = screen_with_groq(groq_client, title)
+                            stage1_rows.append({"link": link, "source": source_name, "title": title,
+                                                "is_catalyst": is_catalyst if groq_ok else None,
+                                                "groq_ok": groq_ok, "groq_ms": groq_ms})
+                            if not is_catalyst:
+                                processed_links.add(link)  # ไม่ต้องกลับมาดูซ้ำ ไม่ใช่ catalyst
+                                skipped_links.append(link)
+                                skipped_by_groq += 1
+                                continue
 
                         asset_tag = detect_asset(full_text)
                         lag_minutes = get_news_lag_minutes(entry)
@@ -831,7 +853,9 @@ def background_bot_worker():
                             price_context_cache[asset_tag] = get_price_context(asset_tag)
                         price_context = price_context_cache[asset_tag]
 
+                        gemini_started = time.perf_counter()
                         res = analyze_advanced(client, title, summary, asset_tag, price_context)
+                        gemini_ms = round((time.perf_counter() - gemini_started) * 1000)
                         analyses_this_scan += 1
                         time.sleep(GEMINI_CALL_DELAY_SECONDS)  # กันยิงรัวจนชนโควตา
 
@@ -866,6 +890,8 @@ def background_bot_worker():
                             "reason": res.get("reason", "-"),
                             "link": link,
                             "lag_minutes": lag_minutes,
+                            "groq_ms": groq_ms,
+                            "gemini_ms": gemini_ms,
                         }
                         new_records.append(record)
                         processed_links.add(link)
@@ -875,8 +901,8 @@ def background_bot_worker():
                                                  record["confidence"], record["action"], record["reason"], link,
                                                  lag_minutes=lag_minutes)
 
-            if new_records or skipped_links:
-                save_records(new_records, skipped_links=skipped_links)
+            if new_records or skipped_links or stage1_rows:
+                save_records(new_records, skipped_links=skipped_links, stage1_rows=stage1_rows)
                 print(f"[{time.strftime('%H:%M:%S')}] Saved {len(new_records)} new items to Neon, "
                       f"skipped {skipped_by_groq} non-catalyst items via Groq."
                       + (" (Gemini cap hit, more pending next round)" if quota_hit else ""))
