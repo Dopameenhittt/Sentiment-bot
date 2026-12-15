@@ -200,6 +200,12 @@ def _render_ui():
         <div class="live-badge"><span class="live-dot"></span> LIVE · {last_update_text}</div>
     </div>
     """, unsafe_allow_html=True)
+    # ข้อความปฏิเสธความรับผิด ตามหัวข้อจริยธรรมการวิจัยในเล่ม (ข้อ "ไม่ใช่คำแนะนำการลงทุน")
+    st.warning(
+        "⚠️ ข้อมูลในหน้านี้สร้างโดยปัญญาประดิษฐ์เพื่อการศึกษาวิจัยเท่านั้น ไม่ใช่คำแนะนำการลงทุน "
+        "ฟิลด์ Action เป็นประเภทสัญญาณเชิงวิเคราะห์ ไม่ใช่คำแนะนำให้ซื้อหรือขาย "
+        "ผู้ใช้ควรตรวจสอบข้อมูลและตัดสินใจด้วยตนเอง"
+    )
 
     st.sidebar.header("🕹 Control Panel")
     if st.sidebar.button("🔄 Force Refresh", use_container_width=True):
@@ -405,7 +411,7 @@ def _render_ui():
     with tab_about:
         st.subheader("ℹ️ หลักการทำงานของระบบ")
         st.markdown(f"""
-        1. **คัดกรองข่าว** จาก RSS 5 แหล่ง ด้วย keyword ที่เกี่ยวกับสินทรัพย์เป้าหมาย
+        1. **คัดกรองข่าว** จากแหล่งข่าว RSS ด้วย keyword ที่เกี่ยวกับสินทรัพย์เป้าหมาย
         2. **Groq** คัดก่อนว่าเป็น catalyst จริงไหม (ประหยัดโควตา Gemini)
         3. **Gemini** วิเคราะห์ sentiment / confidence / คำแนะนำเชิงทิศทาง
         4. แจ้งเตือนเข้า Telegram เฉพาะรายการที่ **confidence ≥ {ALERT_CONFIDENCE_THRESHOLD}%** พร้อมระยะ lag ของข่าว

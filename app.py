@@ -226,7 +226,8 @@ def send_telegram_alert(source, asset, title, sentiment, confidence, action, rea
         f"{lag_line}"
         f"⚡ *Action:* `{action}`\n"
         f"💡 *Reason:* {reason}\n"
-        f"🔗 [View Source]({link})"
+        f"🔗 [View Source]({link})\n\n"
+        f"_ข้อมูลนี้สร้างโดย AI เพื่อการศึกษา ไม่ใช่คำแนะนำการลงทุน_"
     )
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
     try:
