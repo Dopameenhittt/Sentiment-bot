@@ -23,12 +23,13 @@ if not DATABASE_URL:
     raise RuntimeError("DATABASE_URL environment variable is not set. Add it in Render > Environment.")
 
 # เรียงลำดับความสำคัญ: ข่าวการจริง (catalyst) ก่อน กระแสความคิดเห็นใน Reddit ไว้ท้ายสุด
+# แหล่งข่าวชุดที่ 2 (เริ่ม ธ.ค. 2569) แทนชุดเดิมที่ใช้ไม่ได้แล้ว:
+# Yahoo rssindex ตอบ 404, CoinDesk ตอบ 429, Reddit RSS ตอบ 404/429/403
 RSS_FEEDS = {
-    "Yahoo Finance": "https://finance.yahoo.com/news/rssindex",
-    "CoinDesk": "https://www.coindesk.com/arc/outboundfeeds/rss/",
-    "Reddit/WSB": "https://www.reddit.com/r/wallstreetbets/new/.rss",
-    "Reddit/Crypto": "https://www.reddit.com/r/CryptoCurrency/new/.rss",
-    "Reddit/Stocks": "https://www.reddit.com/r/stocks/new/.rss",
+    "Yahoo Finance": "https://feeds.finance.yahoo.com/rss/2.0/headline?s=BTC-USD,ETH-USD,NVDA,TSLA,SPY,GC=F&region=US&lang=en-US",
+    "Cointelegraph": "https://cointelegraph.com/rss",
+    "Decrypt": "https://decrypt.co/feed",
+    "CNBC Markets": "https://www.cnbc.com/id/10000664/device/rss/rss.html",
 }
 
 TARGET_ASSETS = ["BTC", "ETH", "NVDA", "GOLD", "XAUUSD", "FED", "SPY", "TSLA"]
