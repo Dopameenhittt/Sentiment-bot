@@ -155,6 +155,23 @@ def get_price_context(asset):
         return None
 
 
+LATE_FILL_TOLERANCE_SECONDS = 600
+
+
+def price_for_due_time(asset, due_epoch, overdue_seconds):
+    """ราคาสำหรับช่วงเวลาหลังข่าว (15นาที/1ชม./4ชม./24ชม.) ที่ถึงกำหนดแล้ว
+    ถ้าเลยกำหนดไม่เกิน 10 นาที ใช้ราคาปัจจุบัน (get_live_price) ตามเดิม
+    ถ้าเลยกำหนดนานกว่านั้น (เช่น Render หลับหรือระบบหยุด) ต้องใช้ราคาย้อนหลัง ณ เวลาที่ถึงกำหนดจริง
+    เดิมใช้ราคาปัจจุบันเสมอ ทำให้แถวที่ค้างตอนระบบหยุด 9 พ.ย.–15 ธ.ค. 2569 ได้ราคาวันที่ 15 ธ.ค. แทน (ผิด ~40%)"""
+    if overdue_seconds is None or overdue_seconds <= LATE_FILL_TOLERANCE_SECONDS:
+        return get_live_price(asset)
+    coingecko_id = COINGECKO_IDS.get(asset)
+    if not coingecko_id:
+        return None  # ไม่มีราคาย้อนหลังให้ใช้ ปล่อยว่างไว้ดีกว่าใส่ราคาผิดเวลา
+    from datetime import timezone as _tz
+    return get_price_at(coingecko_id, datetime.fromtimestamp(float(due_epoch), _tz.utc))
+
+
 def update_pending_price_checks():
     """เช็คว่าข่าวไหนถึงเวลาต้องบันทึกราคาหลังข่าวแล้วบ้าง (15นาที/1ชม./4ชม./24ชม.)
     เพื่อใช้วัด accuracy จริงทีหลังว่าราคาขยับตามที่ทำนายไหม"""
@@ -170,7 +187,10 @@ def update_pending_price_checks():
                 for column, interval in windows:
                     cur.execute(
                         f"""
-                        SELECT id, asset FROM market_sentiment
+                        SELECT id, asset,
+                               EXTRACT(EPOCH FROM timestamp + INTERVAL '{interval}'),
+                               EXTRACT(EPOCH FROM NOW() - (timestamp + INTERVAL '{interval}'))
+                        FROM market_sentiment
                         WHERE price_at_alert IS NOT NULL
                           AND {column} IS NULL
                           AND timestamp <= NOW() - INTERVAL '{interval}'
@@ -178,8 +198,8 @@ def update_pending_price_checks():
                         """
                     )
                     rows = cur.fetchall()
-                    for row_id, asset in rows:
-                        price = get_live_price(asset)
+                    for row_id, asset, due_epoch, overdue_seconds in rows:
+                        price = price_for_due_time(asset, due_epoch, overdue_seconds)
                         if price is not None:
                             cur.execute(
                                 f"UPDATE market_sentiment SET {column} = %s WHERE id = %s;",
@@ -514,7 +534,10 @@ def update_pending_baseline_checks():
                 for column, interval in windows:
                     cur.execute(
                         f"""
-                        SELECT id, asset FROM baseline_prices
+                        SELECT id, asset,
+                               EXTRACT(EPOCH FROM sampled_at + INTERVAL '{interval}'),
+                               EXTRACT(EPOCH FROM NOW() - (sampled_at + INTERVAL '{interval}'))
+                        FROM baseline_prices
                         WHERE price_now IS NOT NULL
                           AND {column} IS NULL
                           AND sampled_at <= NOW() - INTERVAL '{interval}'
@@ -522,8 +545,8 @@ def update_pending_baseline_checks():
                         """
                     )
                     rows = cur.fetchall()
-                    for row_id, asset in rows:
-                        price = get_live_price(asset)
+                    for row_id, asset, due_epoch, overdue_seconds in rows:
+                        price = price_for_due_time(asset, due_epoch, overdue_seconds)
                         if price is not None:
                             cur.execute(
                                 f"UPDATE baseline_prices SET {column} = %s WHERE id = %s;",
