@@ -15,6 +15,10 @@ from streamlit_autorefresh import st_autorefresh
 from config import get_conn, ALERT_CONFIDENCE_THRESHOLD
 
 
+# จำนวนข่าวล่าสุดที่แสดงในตาราง News Feed (ยอดรวมและกราฟนับจากข่าวทั้งหมด ไม่ถูกจำกัดด้วยค่านี้)
+NEWS_TABLE_LIMIT = 500
+
+
 def render():
     """เรียกจาก app.py หลัง start_bot() เพื่อวาดหน้าเว็บทั้งหมด"""
     _render_ui()
@@ -82,8 +86,9 @@ def _render_ui():
 
 
     @st.cache_data(ttl=25)
-    def load_dashboard_data():
-        """ดึงข้อมูลล่าสุดจาก Neon มาแสดงในแดชบอร์ด"""
+    def load_dashboard_data(asset=None):
+        """ดึงข่าวล่าสุดไม่เกิน NEWS_TABLE_LIMIT รายการมาแสดงในตาราง (ระบุ asset เพื่อกรองเฉพาะสินทรัพย์)
+        ห้ามใช้จำนวนแถวจากฟังก์ชันนี้เป็นยอดรวม ให้ใช้ load_sentiment_counts() แทน"""
         try:
             with get_conn() as conn:
                 df = pd.read_sql(
@@ -93,14 +98,39 @@ def _render_ui():
                            action AS "Action", reason AS "Reason", link AS "Link",
                            timestamp AS "Timestamp", lag_minutes AS "Lag (min)"
                     FROM market_sentiment
+                    WHERE %(asset)s::text IS NULL OR asset = %(asset)s
                     ORDER BY timestamp DESC
-                    LIMIT 500;
+                    LIMIT %(limit)s;
                     """,
-                    conn
+                    conn,
+                    params={"asset": asset, "limit": NEWS_TABLE_LIMIT},
                 )
             return df
         except Exception as e:
             st.error(f"Error loading data from Neon: {e}")
+            return pd.DataFrame()
+
+
+    @st.cache_data(ttl=25)
+    def load_sentiment_counts():
+        """นับข่าวทั้งหมดในฐานข้อมูล แยกตามสินทรัพย์และ sentiment (ให้ Neon นับ ไม่ต้องดึงทุกแถวมา)"""
+        try:
+            with get_conn() as conn:
+                return pd.read_sql(
+                    """
+                    SELECT asset AS "Asset", sentiment AS "Sentiment",
+                           COUNT(*) AS "N",
+                           COUNT(*) FILTER (WHERE confidence >= %(threshold)s) AS "HighConf",
+                           COALESCE(SUM(lag_minutes), 0)::float AS "LagSum",
+                           COUNT(lag_minutes) AS "LagN"
+                    FROM market_sentiment
+                    GROUP BY asset, sentiment;
+                    """,
+                    conn,
+                    params={"threshold": ALERT_CONFIDENCE_THRESHOLD},
+                )
+        except Exception as e:
+            st.error(f"Error loading sentiment counts from Neon: {e}")
             return pd.DataFrame()
 
 
@@ -182,6 +212,7 @@ def _render_ui():
 
 
     df = load_dashboard_data()
+    counts_df = load_sentiment_counts()
 
     # ---------- Header with live status badge ----------
     last_update_text = "รอข้อมูล..."
@@ -213,20 +244,23 @@ def _render_ui():
         st.rerun()
     st.sidebar.caption(f"Alert threshold: confidence ≥ {ALERT_CONFIDENCE_THRESHOLD}%")
 
-    if df.empty or "Sentiment" not in df.columns:
+    if df.empty or counts_df.empty:
         st.info("ยังไม่มีข้อมูลเพียงพอสำหรับการวิเคราะห์ กำลังรอ Background Bot สแกนรอบแรก...")
         st.stop()
 
-    if "Asset" in df.columns:
-        assets_list = ["ALL"] + sorted(df["Asset"].dropna().unique().tolist())
-        selected_asset = st.sidebar.selectbox("🎯 Filter Asset / Ticker:", assets_list)
-        if selected_asset != "ALL":
-            df = df[df["Asset"] == selected_asset]
+    assets_list = ["ALL"] + sorted(counts_df["Asset"].dropna().unique().tolist())
+    selected_asset = st.sidebar.selectbox("🎯 Filter Asset / Ticker:", assets_list)
+    if selected_asset != "ALL":
+        df = load_dashboard_data(selected_asset)
+        counts_df = counts_df[counts_df["Asset"] == selected_asset]
 
-    total_posts = len(df)
-    bullish_count = len(df[df["Sentiment"].str.contains("Bullish", case=False, na=False)])
-    bearish_count = len(df[df["Sentiment"].str.contains("Bearish", case=False, na=False)])
-    neutral_count = len(df[df["Sentiment"].str.contains("Neutral", case=False, na=False)])
+    def _count_sentiment(name):
+        return int(counts_df.loc[counts_df["Sentiment"].str.contains(name, case=False, na=False), "N"].sum())
+
+    total_posts = int(counts_df["N"].sum())
+    bullish_count = _count_sentiment("Bullish")
+    bearish_count = _count_sentiment("Bearish")
+    neutral_count = _count_sentiment("Neutral")
 
     if total_posts > 0:
         net_score = (bullish_count - bearish_count) / total_posts
@@ -276,8 +310,9 @@ def _render_ui():
         with col_pie:
             st.subheader("📊 Sentiment Breakdown")
             fig_pie = px.pie(
-                df,
+                counts_df,
                 names="Sentiment",
+                values="N",
                 color="Sentiment",
                 color_discrete_map={"Bullish": "#4ade80", "Bearish": "#f87171", "Neutral": "#94a3b8"},
                 hole=0.45,
@@ -288,11 +323,11 @@ def _render_ui():
             )
             st.plotly_chart(fig_pie, use_container_width=True)
 
-        if "Asset" in df.columns and total_posts > 0:
+        if total_posts > 0:
             st.subheader("🪙 Sentiment by Asset")
             asset_summary = (
-                df.groupby("Asset")["Sentiment"]
-                .value_counts()
+                counts_df.groupby(["Asset", "Sentiment"])["N"]
+                .sum()
                 .unstack(fill_value=0)
                 .reindex(columns=["Bullish", "Bearish", "Neutral"], fill_value=0)
             )
@@ -310,12 +345,15 @@ def _render_ui():
     with tab_news:
         st.subheader("📰 Real-time News & Trade Recommendation")
 
-        high_conf = df[df["Confidence"].astype(float) >= ALERT_CONFIDENCE_THRESHOLD]
+        high_conf_count = int(counts_df["HighConf"].sum())
         lag_caption = ""
-        if "Lag (min)" in df.columns and df["Lag (min)"].notna().any():
-            avg_lag = round(df["Lag (min)"].dropna().astype(float).mean(), 1)
+        lag_n = int(counts_df["LagN"].sum())
+        if lag_n > 0:
+            avg_lag = round(counts_df["LagSum"].sum() / lag_n, 1)
             lag_caption = f" · ⏱ lag เฉลี่ย {avg_lag} นาที (นับจากข่าวเผยแพร่ถึงตอนวิเคราะห์เสร็จ)"
-        st.caption(f"🔔 {len(high_conf)} รายการผ่านเกณฑ์แจ้งเตือน (confidence ≥ {ALERT_CONFIDENCE_THRESHOLD}%) จากทั้งหมด {total_posts} รายการ{lag_caption}")
+        st.caption(f"🔔 {high_conf_count} รายการผ่านเกณฑ์แจ้งเตือน (confidence ≥ {ALERT_CONFIDENCE_THRESHOLD}%) จากทั้งหมด {total_posts} รายการ{lag_caption}")
+        if total_posts > len(df):
+            st.caption(f"ตารางแสดง {len(df)} รายการล่าสุด")
 
         display_df = df.sort_values(by="Timestamp", ascending=False).copy() if "Timestamp" in df.columns else df.copy()
         st.dataframe(
