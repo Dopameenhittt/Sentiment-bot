@@ -23,6 +23,31 @@ from config import (
 # =================================================
 
 
+class QuotaExceeded(Exception):
+    """API ตอบ 429 (โควตาเต็ม) — retry_seconds คือเวลาที่ควรพักก่อนเรียกใหม่"""
+    def __init__(self, retry_seconds):
+        super().__init__(f"quota exceeded, retry in {retry_seconds}s")
+        self.retry_seconds = retry_seconds
+
+
+QUOTA_PAUSE_DEFAULT_SECONDS = 1800
+QUOTA_PAUSE_MIN_SECONDS = 60
+QUOTA_PAUSE_MAX_SECONDS = 3600  # ลองใหม่อย่างน้อยชั่วโมงละครั้ง เผื่อโควตากลับมาหรืออัปเกรดแพ็กเกจแล้ว
+
+
+def quota_pause_seconds(exc):
+    """คืนจำนวนวินาทีที่ควรพักถ้า exc คือ 429 (อ่านจากข้อความ เช่น 'retry in 10h20m32.7s'), ไม่ใช่ 429 คืน None"""
+    if 429 not in (getattr(exc, "status_code", None), getattr(exc, "code", None)):
+        return None
+    match = re.search(r"(?:again|retry) in ([\d.hms]+)", str(exc))
+    parts = re.findall(r"(\d+(?:\.\d+)?)(ms|h|m|s)", match.group(1)) if match else []
+    if not parts:
+        return QUOTA_PAUSE_DEFAULT_SECONDS
+    unit_seconds = {"h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    seconds = sum(float(value) * unit_seconds[unit] for value, unit in parts)
+    return round(min(max(seconds, QUOTA_PAUSE_MIN_SECONDS), QUOTA_PAUSE_MAX_SECONDS))
+
+
 def screen_with_groq(groq_client, title):
     """
     คัดกรองก่อนว่าข่าวนี้เป็น catalyst ที่มีโอกาสขยับราคาจริงไหม
@@ -30,6 +55,7 @@ def screen_with_groq(groq_client, title):
     ไว้สำหรับข่าวที่มีโอกาสเป็นสัญญาณจริงเท่านั้น
     คืนค่า (is_catalyst, groq_ok, groq_ms) — groq_ok=False เมื่อเรียก Groq ไม่สำเร็จ
     groq_ms คือเวลาที่ใช้เรียก Groq (มิลลิวินาที) เก็บไว้ประเมินผลขั้นที่ 1 และเวลาประมวลผล
+    โควตาเต็ม (429) จะ raise QuotaExceeded เพื่อให้ worker พัก ไม่ปล่อยข่าวที่ยังไม่คัดไปกินโควตา Gemini
     """
     if not GROQ_API_KEY:
         return True, False, None  # ไม่ได้ตั้งค่า Groq ไว้ ให้ผ่านไปวิเคราะห์กับ Gemini ตามปกติ
@@ -51,6 +77,9 @@ Respond strictly in JSON: {{"is_catalyst": true or false}}"""
         return bool(result.get("is_catalyst", False)), True, groq_ms
     except Exception as e:
         print(f"Groq screen error: {type(e).__name__}: {e}")
+        pause = quota_pause_seconds(e)
+        if pause is not None:
+            raise QuotaExceeded(pause) from e
         groq_ms = round((time.perf_counter() - started) * 1000)
         return True, False, groq_ms  # Groq ล้มเหลว ให้ผ่านไปให้ Gemini ตัดสินแทน กันข่าวสำคัญหลุด
 
@@ -314,6 +343,9 @@ def analyze_advanced(client, title, summary="", asset="", price_context=None):
         return json.loads(response.text.strip())
     except Exception as e:
         print(f"Gemini analyze error: {type(e).__name__}: {e}")
+        pause = quota_pause_seconds(e)
+        if pause is not None:
+            raise QuotaExceeded(pause) from e
         # สำคัญ: คืน None แทนการยัด fallback dict ปลอมๆ เข้าไป — เดิมทีเคย return
         # {"sentiment": "Neutral", "reason": "Analysis unavailable"} ซึ่งทำให้โค้ดที่เรียกใช้แยกไม่ออก
         # ระหว่าง "วิเคราะห์แล้วได้ Neutral จริง" กับ "Gemini ล้มเหลว (โควตาเต็ม/503)" แล้วดัน mark ว่า
@@ -725,6 +757,27 @@ def load_processed_links():
     return links
 
 
+def load_groq_passed():
+    """โหลดข่าวที่ Groq คัดผ่านแล้วแต่ Gemini ยังไม่ได้วิเคราะห์ (7 วันล่าสุด) เพื่อไม่ต้องคัดซ้ำหลัง restart
+    คืน dict {link: groq_ms}"""
+    try:
+        with get_conn() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    SELECT s.link, MAX(s.groq_ms)
+                    FROM stage1_log s
+                    WHERE s.groq_ok AND s.is_catalyst AND s.logged_at > now() - interval '7 days'
+                      AND NOT EXISTS (SELECT 1 FROM processed_links p WHERE p.link_url = s.link)
+                    GROUP BY s.link;
+                    """
+                )
+                return dict(cur.fetchall())
+    except Exception as e:
+        print(f"Load Groq-passed links error: {e}")
+        return {}
+
+
 def save_records(rows, skipped_links=None, stage1_rows=None):
     """บันทึกผลวิเคราะห์ + ลิงก์ที่ประมวลผลแล้วลง Neon (แทน CSV เดิม)
     skipped_links: ลิงก์ที่ Groq คัดว่าไม่ใช่ catalyst ต้องบันทึกลง processed_links ด้วย
@@ -792,6 +845,12 @@ def background_bot_worker():
     groq_client = Groq(api_key=GROQ_API_KEY) if GROQ_API_KEY else None
     processed_links = load_processed_links()
     print(f"Loaded {len(processed_links)} previously processed links from Neon.")
+    # ข่าวที่ Groq คัดผ่านแล้วและรอ Gemini อยู่ {link: groq_ms} — ไม่ต้องเรียก Groq ซ้ำตอนลองใหม่
+    groq_passed = load_groq_passed()
+    print(f"Loaded {len(groq_passed)} Groq-passed links waiting for Gemini.")
+    # เวลา (epoch) ที่จะกลับมาเรียก API แต่ละตัวได้อีกหลังโควตาเต็ม
+    groq_paused_until = 0.0
+    gemini_paused_until = 0.0
     # ลิงก์ที่ Gemini เพิ่งวิเคราะห์ล้มเหลว (โควตาเต็ม/503 ฯลฯ) — เก็บเวลาที่ล้มเหลวไว้ "ชั่วคราว" ในหน่วยความจำ
     # (ไม่ใช่ processed_links ถาวรใน Neon) เพื่อพักไม่ลองซ้ำทันทีในรอบสแกนถัดไป กันไม่ให้ข่าวตัวเดิมที่พัง
     # ค้างอยู่หัวคิวมาบล็อกข่าวใหม่ทุกรอบ 3 นาที แต่ก็ยังกลับมาลองใหม่ได้เองหลังพัก ไม่ทิ้งถาวรเหมือนเดิม
@@ -821,6 +880,7 @@ def background_bot_worker():
             stage1_rows = []
             analyses_this_scan = 0
             skipped_by_groq = 0
+            waiting_for_quota = 0
             quota_hit = False
             consecutive_failures = 0
             # ถ้า Gemini พังติดกันหลายครั้งในรอบเดียว แปลว่าโควตาน่าจะหมดจริงๆ วันนี้
@@ -856,9 +916,19 @@ def background_bot_worker():
 
                     if any(_word_match(full_text.upper(), k) for k in KEYWORDS):
                         # ด่านแรก: ให้ Groq คัดว่าเป็น catalyst จริงไหม ก่อนจะเปลือง Gemini quota
-                        groq_ms = None
-                        if groq_client:
-                            is_catalyst, groq_ok, groq_ms = screen_with_groq(groq_client, title)
+                        # ข่าวที่คัดผ่านแล้วใช้ผลเดิม ส่วนข่าวใหม่ตอนโควตา Groq เต็มจะรอรอบหน้า
+                        groq_ms = groq_passed.get(link)
+                        if groq_client and link not in groq_passed:
+                            if time.time() < groq_paused_until:
+                                waiting_for_quota += 1
+                                continue
+                            try:
+                                is_catalyst, groq_ok, groq_ms = screen_with_groq(groq_client, title)
+                            except QuotaExceeded as e:
+                                groq_paused_until = time.time() + e.retry_seconds
+                                waiting_for_quota += 1
+                                print(f"[{time.strftime('%H:%M:%S')}] Groq quota reached, paused for {e.retry_seconds}s")
+                                continue
                             stage1_rows.append({"link": link, "source": source_name, "title": title,
                                                 "is_catalyst": is_catalyst if groq_ok else None,
                                                 "groq_ok": groq_ok, "groq_ms": groq_ms})
@@ -867,6 +937,13 @@ def background_bot_worker():
                                 skipped_links.append(link)
                                 skipped_by_groq += 1
                                 continue
+                            if groq_ok:
+                                groq_passed[link] = groq_ms
+
+                        # โควตา Gemini เต็ม: เก็บข่าวไว้วิเคราะห์ทีหลัง (Groq ยังคัดข่าวใหม่ต่อได้)
+                        if time.time() < gemini_paused_until:
+                            waiting_for_quota += 1
+                            continue
 
                         asset_tag = detect_asset(full_text)
                         lag_minutes = get_news_lag_minutes(entry)
@@ -878,7 +955,13 @@ def background_bot_worker():
                         price_context = price_context_cache[asset_tag]
 
                         gemini_started = time.perf_counter()
-                        res = analyze_advanced(client, title, summary, asset_tag, price_context)
+                        try:
+                            res = analyze_advanced(client, title, summary, asset_tag, price_context)
+                        except QuotaExceeded as e:
+                            gemini_paused_until = time.time() + e.retry_seconds
+                            waiting_for_quota += 1
+                            print(f"[{time.strftime('%H:%M:%S')}] Gemini quota reached, paused for {e.retry_seconds}s")
+                            continue
                         gemini_ms = round((time.perf_counter() - gemini_started) * 1000)
                         analyses_this_scan += 1
                         time.sleep(GEMINI_CALL_DELAY_SECONDS)  # กันยิงรัวจนชนโควตา
@@ -919,6 +1002,7 @@ def background_bot_worker():
                         }
                         new_records.append(record)
                         processed_links.add(link)
+                        groq_passed.pop(link, None)
 
                         if record["confidence"] >= ALERT_CONFIDENCE_THRESHOLD and record["sentiment"] in ["Bullish", "Bearish"]:
                             send_telegram_alert(source_name, asset_tag, title, record["sentiment"],
@@ -932,6 +1016,8 @@ def background_bot_worker():
                       + (" (Gemini cap hit, more pending next round)" if quota_hit else ""))
             else:
                 print(f"[{time.strftime('%H:%M:%S')}] Scan complete. No new items.")
+            if waiting_for_quota:
+                print(f"[{time.strftime('%H:%M:%S')}] {waiting_for_quota} items waiting for API quota.")
 
             update_pending_price_checks()  # เช็คว่ามีข่าวไหนถึงเวลาบันทึกราคาหลังข่าวแล้วบ้าง
             update_pending_baseline_checks()  # เช็ค baseline sample ที่ถึงเวลาบันทึกราคาด้วยเหมือนกัน
